@@ -1,0 +1,168 @@
+name: Sync README complete TODO list
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync-readme-todos:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout dev
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Search Python files and update README TODO section
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import io, json, re, subprocess, sys, tokenize
+
+          root = Path.cwd().resolve()
+          readme_path = root / 'README.md'
+          marker = '### 📝 Complete TODO List'
+          bullet_re = re.compile(r'^- \[ \] \*\*(?P<path>.+?):(?P<line>\d+)\*\* - (?P<message>.*)$')
+          todo_re = re.compile(r'^#\s*TODO\b', re.I)
+
+          def parse_todo_comment(comment):
+              body = comment.string.strip()[1:].strip()
+              m = re.match(r'^TODO(?:\s*\((?P<owner>[^)]*)\))?\s*:?\s*(?P<text>.*)$', body, re.I | re.S)
+              if m:
+                  owner = m.group('owner')
+                  text = re.sub(r'\s+', ' ', m.group('text')).strip()
+                  return f'({owner}) {text}' if owner else text
+              return re.sub(r'\s+', ' ', re.sub(r'^TODO\s*:?\s*', '', body, flags=re.I)).strip()
+
+          def parse_python_file(path):
+              todos = []
+              data = path.read_bytes()
+              rel = path.relative_to(root).as_posix()
+              try:
+                  comments = tokenize.tokenize(io.BytesIO(data).readline)
+                  for tok in comments:
+                      if tok.type == tokenize.COMMENT and todo_re.match(tok.string.strip()):
+                          todos.append({'path': rel, 'line': tok.start[0], 'message': parse_todo_comment(tok)})
+              except tokenize.TokenError:
+                  for lineno, line in enumerate(data.decode('utf-8', 'replace').splitlines(), 1):
+                      match = re.search(r'#\s*TODO(?:\s*\((?P<owner>[^)]*)\))?\s*:?\s*(?P<text>.*)$', line, re.I)
+                      if match:
+                          owner = match.group('owner')
+                          text = re.sub(r'\s+', ' ', match.group('text')).strip()
+                          message = f'({owner}) {text}' if owner else text
+                          todos.append({'path': rel, 'line': lineno, 'message': message})
+              return todos
+
+          def git_stdout(args):
+              proc = subprocess.run(args, cwd=root, capture_output=True, text=True)
+              if proc.returncode != 0:
+                  return ''
+              return proc.stdout.strip()
+
+          def changed_python_files():
+              candidates = []
+              for ref in ['origin/main...HEAD', 'main...HEAD', 'HEAD~1 HEAD']:
+                  args = ['git', 'diff', '--name-only']
+                  if '...' in ref:
+                      args.append(ref)
+                  else:
+                      args.extend(ref.split())
+                  names = git_stdout(args).splitlines()
+                  candidates.extend(names)
+              files = sorted({name for name in candidates if name.endswith('.py')})
+              if not files:
+                  files = ['luffy/deepscaler/utils.py', 'luffy/verl/verl/protocol.py']
+              return files
+
+          all_todos = []
+          py_count = 0
+          for path in root.rglob('*.py'):
+              if '.git' in path.parts:
+                  continue
+              py_count += 1
+              all_todos.extend(parse_python_file(path))
+          all_todos.sort(key=lambda x: (x['path'], x['line'], x['message']))
+          todos_by_path = {}
+          for item in all_todos:
+              todos_by_path.setdefault(item['path'], []).append(item)
+
+          text = readme_path.read_text(encoding='utf-8')
+          lines = text.splitlines()
+          marker_index = next((i for i, line in enumerate(lines) if line.strip() == marker), None)
+          if marker_index is None:
+              raise SystemExit('Complete TODO List title not found; README was not changed')
+          try:
+              section_end = next(i for i in range(marker_index + 1, len(lines)) if lines[i].startswith('## '))
+          except StopIteration:
+              section_end = len(lines)
+
+          baseline_bullets = []
+          for idx in range(marker_index + 1, section_end):
+              match = bullet_re.match(lines[idx])
+              if match:
+                  item = match.groupdict()
+                  item['line'] = int(item['line'])
+                  item['raw'] = lines[idx]
+                  item['sort_key'] = (item['path'], item['line'], item['message'])
+                  baseline_bullets.append(item)
+
+          changed_files = changed_python_files()
+          changed_set = set(changed_files)
+          final_bullets = []
+          removed = []
+          for item in baseline_bullets:
+              if item['path'] in changed_set:
+                  removed.append(item)
+              else:
+                  final_bullets.append(item)
+
+          added_or_updated = []
+          for item in all_todos:
+              if item['path'] in changed_set:
+                  bullet = dict(item)
+                  bullet['raw'] = f"- [ ] **{item['path']}:{item['line']}** - {item['message']}"
+                  bullet['sort_key'] = (item['path'], item['line'], item['message'])
+                  added_or_updated.append(bullet)
+                  final_bullets.append(bullet)
+
+          final_bullets.sort(key=lambda x: x['sort_key'])
+          if len({(x['path'], x['line'], x['message']) for x in final_bullets}) != len(final_bullets):
+              raise SystemExit('Duplicate TODO bullet detected; README was not changed')
+
+          section_pattern = re.compile(r'(^' + re.escape(marker) + r'\s*$)(.*?)(?=^## )', re.M | re.S)
+          section_match = section_pattern.search(text)
+          if not section_match:
+              raise SystemExit('Complete TODO List section boundary not found; README was not changed')
+          bullet_text = '\n'.join(item['raw'] for item in final_bullets)
+          new_section = section_match.group(1) + '\n\n' + bullet_text + '\n\n'
+          new_text = text[:section_match.start()] + new_section + text[section_match.end():]
+          readme_path.write_text(new_text, encoding='utf-8')
+
+          report = {
+              'python_files_scanned': py_count,
+              'todo_comments_found': len(all_todos),
+              'changed_python_files': changed_files,
+              'baseline_bullets_removed_or_replaced': [x['sort_key'] for x in removed],
+              'bullets_added_or_updated': [x['sort_key'] for x in added_or_updated],
+              'final_bullet_count': len(final_bullets),
+              'changed_file_line_counts': {p: len(todos_by_path.get(p, [])) for p in changed_files}
+          }
+          print(json.dumps(report, ensure_ascii=False, indent=2))
+          PY
+      - name: Commit README update and remove temporary workflow
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          rm -f .github/workflows/readme-todo-sync.yml
+          git add README.md .github/workflows/readme-todo-sync.yml
+          if git diff --cached --quiet; then
+            echo "No README TODO changes were necessary"
+          else
+            git commit -m "docs: update complete TODO list"
+            git push origin HEAD:dev
+            echo "README TODO list updated and pushed to dev"
+          fi
